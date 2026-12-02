@@ -18,6 +18,12 @@ clang process.
 This document is to propose building only the out-of-process support which
 gives the caller a more performant and secure solution.
 
+The accepted decision is out-of-process compilation. The current public contracts
+are specified in [proposal 0008](0008-c-interface-compiler-library.md), with worker
+hosting detailed in [proposal 0012](0012-outofproc-compiler-api-architecture.md).
+Those proposals refine the original pool and lifetime sketch without changing
+the accepted hosting decision.
+
 ### Why have an api at all?  Why not just run clang.exe yourself?
 
 Before diving into any details we should discuss why we even need an
@@ -47,9 +53,9 @@ calling application's process.
 
 ### Why prefer an out of process solution?
 
-* Security is a concern when compiling a shader in a process space that is
-considered protected.  An out of process design would move that concern to an
-isolated process.
+* A worker process contains compiler crashes outside the host application.
+Host-mediated filesystem access is specified in proposal 0012.
+Process separation and VFS mediation do not constitute an operating-system sandbox.
 
 * Running multiple instances of clang In-process across multiple threads has
 known thread-safety concerns for the clang compiler. The clang compiler holds
@@ -75,20 +81,16 @@ taken down not the application with an out-of-process design.
 
 ### What could an out-of-process design look like?
 
-The architecture for an out of process design will behave in a similar way to
-the MSBuild design. The system functions as a Process Pool.  This allows the
-the compilation work to take advantage of systems that have multiple
-processors, or multiple-core processors. A separate compiler process
-is created for each available processor. For example, if the system has four
-processors, then four compiler processes are created.
+The system uses a bounded process pool to execute queued compilations concurrently.
+Worker count and queue limits are configurable rather than fixed to processor count.
+Each API instance references a pool and retains the state needed by its jobs.
 
-The process pool will be associated to an instance of the compiler library
-and will live as long as that instance is alive.  Compilation requests will
-be queued and the pool of processes that work through compilation requests.
+Proposal 0012 proposes sharing compatible pools within the host process.
+That proposal records remaining decisions about sharing and configurable instance
+lifetime. Shutting down one instance must not cancel another instance's jobs.
 
-Communication between with the process pool will be done using a named pipe
-IPC mechanism. Pipe names will be unique to the process that is being
-communicated with. Results are communicated back over the IPC mechanism.
+Bidirectional IPC carries compilation requests, host filesystem requests, and output
+components. Proposal 0012 defines the transport requirements and protocol planning gates.
 
 ### Error handling
 
@@ -99,10 +101,12 @@ and the application will choose how to handle it.
 
 ## Detailed design
 
-A detailed design of the out-of-process system has not been created.
-There is an interesting example of an approach for a general purpose system
-called 'Compiler Services'. This was presented as an option to support editors
-and work with compiler databases. The proposal was called
+The current design is split between proposal 0008's public API contracts and
+proposal 0012's server architecture. Both identify open decisions and implementation
+acceptance criteria.
+
+A related general-purpose approach called 'Compiler Services' supported editors
+and compiler databases. The proposal was called
 [Clang C++ Services](https://github.com/chandlerc/llvm-designs/blob/master/ClangService.rst)
 
 ## Alternatives considered

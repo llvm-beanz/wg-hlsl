@@ -45,9 +45,20 @@ This export could be part of an existing shared library exposed from clang
 (example: libClang, libTooling, etc) or a completely new library that is HLSL
 specific. (example: libHlsl, libCompile).
 
-Support for [legacy HLSL compiler toolchains](#alternatives-considered-for-supporting-legacy-toolchains)
-will also be addressed in this proposal. The design will help migration of
-older DXC-based solutions to adopt clang as the preferred HLSL compiler.
+This proposal defines a compilation API for clients migrating from DXC to
+Clang. It does not provide binary compatibility with DXC's COM interfaces.
+
+### Scope
+
+The API covers compilation, input access, diagnostics, and emitted artifacts.
+Driver-specific argument handling is separate from job execution.
+IntelliSense moves to Language Server Protocol services. Linking, validation,
+reflection inspection, and container manipulation belong to separate libraries
+or proposals. Compilation can emit reflection data and debug information without
+providing APIs to inspect those artifacts.
+
+The [architecture](#architecture) below defines the proposed contracts.
+The DXC inventory and examples describe existing behavior, not required API parity.
 
 ## Detailed design
 
@@ -66,8 +77,9 @@ supports the following features.
 * [PDB Symbol Access](#shader-pdbs)
 * [Intellisense Apis](#intellisense)
 
-These features will also need to be supported by the new c-style library.
-Code snippets on how to use the COM library are located
+Only the compilation functionality is in scope for this proposal.
+The remaining features identify migration dependencies for separate work.
+Code snippets using the existing COM library are located
 in [DXC api code snippets](#dxc-code-snippets).
 
 ### DXC Library Api descriptions and code snippets
@@ -383,7 +395,7 @@ about the many different parts of the shader.
 
 * [Shader Description](#shader-description)
 * [Buffers](#shader-buffers-description)
-* [Variables and type information](#shader-types=and-variables)
+* [Variables and type information](#shader-types-and-variables)
 * [Functions and parameters](#shader-functions-and-parameters)
 
 ```c++
@@ -739,11 +751,9 @@ There is a whole additional set of interfaces shipped as part of the dxc
 compiler download included in dxcisense.h.  These interfaces are used to
 implement shader source GUI experiences.  
 
-This document will not go into much detail on these interfaces but they do
-need to be called out as supported by the DXC library.  PIX is an example of a
-tool that currently uses these interfaces.  Support for things like this in
-clang can be done via a language server protocol.  Language service protocols
-standardize the communication between tooling and code editors.
+These interfaces are listed as existing DXC functionality, not proposed C API
+entry points. PIX is an example of a current consumer. Clang editor integration
+will use Language Server Protocol services instead of reproducing these interfaces.
 [Language Server Protocol](https://learn.microsoft.com/en-us/visualstudio/extensibility/language-server-protocol?view=vs-2022)
 
 ```c++
@@ -1000,534 +1010,355 @@ if (compileResult->HasOutput(DXC_OUT_OBJECT)) {
 ```
 
 ## Architecture
-This section describes the surface area calling pattern choices for the
-c-style api.
+This section defines the public contracts for API implementers and clients.
+[Proposal 0005](0005-inproc-outofproc-compiler-api-support.md) establishes
+out-of-process execution. [Proposal 0012](0012-outofproc-compiler-api-architecture.md)
+defines worker processes, IPC, deployment, and host filesystem access.
 
-### Why have a library at all?  Why not just run clang.exe yourself?
-Before diving into the library details we should discuss why we even need a
-library at all.  Why can't clients just execute clang with some options
-and compile their shaders? They can and will. Running clang.exe is a mainline
-supported scenario but we need more to support additional features like
-Include Handlers which are supported by the DXC COM-base DXC library today.
+### Library and driver boundaries
 
-[Include Handlers](#include-handlers) are a way for clients to hook into the
-compilation process and load include dependencies on demand as needed.
+The public interface uses portable C declarations and POSIX-style explicit
+lifetime management. It must not require POSIX types or facilities on Windows.
+Public strings and source text use UTF-8 `char` sequences.
+Binary buffers use explicit byte counts and do not imply an encoding or null terminator.
 
-### Where should this library be built?
+The API library is dynamically loaded. Its compiler server is located relative
+to that library, not through the working directory or `PATH`.
+The exact LLVM build target and installation layout remain implementation-plan
+decisions. Library and protocol versions require compatibility checks before work
+is dispatched.
 
-TODO: figure this out
+Execution is independent of driver argument handling. Driver-specific builders
+produce immutable requests for supported modes, including Clang and DXC modes.
+Builders accept argument arrays rather than shell command strings.
+Requests include an explicit virtual working directory, input filenames, target,
+and relevant environment settings. Driver defaults must not silently inherit
+mutable host process state.
 
-### What does the new library design look like?
-The clang compiler based library is c-style only.  It will follow a create/
-destroy pattern for any objects that require lifetime management.
+The abstraction supports additional compiler drivers through adapters.
+An arbitrary external executable cannot satisfy the contract without implementing
+the server protocol, filesystem mediation, and output capture.
 
-#### Library creation and lifetime
-Instances of the compiler library are created using
-clang_createCompilerLibrary(). Library instances must be destroyed
-using clang_disposeCompilerLibrary().
+### Instances, requests, and jobs
 
-```c++
-/**
-* An opaque type representing the compiler library.
-*/
-typedef void* CompilerLibraryInstance;
+An instance selects configuration, filesystem providers, and a process pool.
+Instances are thread-safe. Pool worker limits, queue limits, and shutdown policy
+are configurable. Exact defaults are listed under [open decisions](#open-decisions).
 
-/**
-* Creates an instance of a compiler. Compiler instances must be destroyed by
-* calling clang_disposeCompilerLibrary.
-*/
-CompilerLibraryInstance clang_createCompilerLibrary();
+A request describes one compilation and is immutable after construction.
+A job retains the request and all resources needed for execution.
+Arguments and filenames are copied during request construction.
+Input contents are copied or retained through explicit buffer ownership hooks.
+Submission never leaves untracked pointers into temporary caller storage.
 
-/**
-* Destroy the given compiler instance.
-*
-* Any compilations in progress associated with the specified instance
-* will be cancelled.
-*/
-void clang_disposeCompilerLibrary(CompilerLibraryInstance instance);
+A job is a reference-counted C future. It supports polling, timed waiting,
+cancellation, and result acquisition from multiple threads.
+Synchronous compilation uses the same submission and waiting path.
+Every job receives a nonzero cookie before submission. Cookies are unique within
+the loaded API library's lifetime and are not reused after job destruction.
+Cookies identify jobs in diagnostics and IPC. They do not own resources or
+replace retained job handles.
+
+The lifecycle is:
+
+```text
+created -> queued -> running -> completed
+   |          |         |
+   +----------+---------+----> canceled
+   |
+   +------------------------> submission failed
 ```
 
-#### Errors and extended information
-Errors will be reported as error codes but additional information can be 
-gathered using clang_getCompilerLibraryResult(). Results instances must be
-destroyed using clang_disposeCompilerLibraryResult().
+A completed job carries success or failure status, including worker crashes.
+Each job accepts one submission attempt. Repeated submission returns an error
+without replacing the original status or result.
+Queue admission failure resolves the existing job as submission failed.
+Failure to allocate a job returns an error without a handle or cookie.
+No error-reporting path requires allocating a result object.
 
-Additional information includes captured stdout and stderr traffic emitted
-from the compiler during compilation. This is useful for seeing any warnings
-or other state output from the compiler.
+### API outline
 
-```c++
-/**
- * Error codes returned by library routines.
- *
- * Zero (\c HlslError_Success) is the only error code indicating success.
- * Other error codes, including not yet assigned non-zero values, indicate
- * errors.
- * 
- * Check CompilerLibraryResult for additional details from library 
- * operations. This will include additional stdout/stderr outputs
- * that occured during the call.
- */
-enum CompilerLibraryErrorCode {
-    /**
-     * No error.
-     */
-    CompilerLibraryError_Success = 0,
+The following declarations describe the lifecycle, not a frozen ABI.
+Request builders, filesystem provider configuration, and instance configuration
+require follow-up declarations before header stabilization.
 
-    /**
-     * A generic error code.
-     *
-     * Errors of this kind can get their own specific error codes in future
-     * library versions.
-     */
-    CompilerLibraryError_Failure = 1,
+```c
+#include <stddef.h>
+#include <stdint.h>
 
-    /**
-     * The operation is currently in progress.
-     */
-    CompilerLibraryError_Busy = 2,
-
-    /**
-     * The operation has been canceled.
-     */
-    CompilerLibraryError_Canceled = 3,
-
-    /**
-     * The function detected that the arguments violate the function
-     * contract.
-     */
-    CompilerLibraryError_InvalidArguments = 4,
-
-    /**
-     * The function detected that the specified cookie value
-     * is invalid.
-     */
-    CompilerLibraryError_InvalidCookie = 5,
-
-    /**
-     * The timeout value for waiting for an operation to be completed
-     * has been reached.
-     */
-    CompilerLibraryError_WaitTimeout = 6,
-};
-
-/**
- * Extended error and result information collected during library
- * operations.
- */
-struct CompilerLibraryResult
-{
-    /**
-     * An error code indicating success or otherwise.
-     */
-    CompilerLibraryErrorCode error_code;
-
-    /**
-     * An opaque type that matches the cookie associated
-     * with the operation.
-     */
-    CompilerLibraryCookie operation_cookie;
-
-    /**
-     * Null terminated text buffer containing the captured
-     * stdout traffic output during compilation.
-     */
-    const char* stdout_text;
-
-    /**
-     * Size of the stdout_text buffer in bytes.
-     */
-    int stdout_size_bytes;
-
-    /**
-     * Null terminated text buffer containing the captured
-     * stderr traffic output during compilation.
-     */
-    const char* stderr_text;
-
-    /**
-     * Size of the stdout_text buffer in bytes.
-     */
-    int stderr_size_bytes;
-};
-
-/**
-* Retrieve additonal compilation result information.
-*
-* A return value of false indicates there are no additional results to 
-* retrieve.
-* 
-* \param instance the compiler instance
-*
-* \param cookie an opaque value returned from clang_compile_async that
-* identifies the operation whos results we want to retrieve.
-* 
-* \param result additional information for the compile operation.
-* clang_disposeCompilerLibraryResult must be called to free allocated
-* result memory.
-*/
-bool clang_getCompilerLibraryResult(
-    CompilerLibraryInstance instance,
-    CompilerLibraryCookie cookie,
-    CompilerLibraryResult** result);
-
-/**
-* Destroy the given compiler results.
-* 
-* \param result information to destroy.
-*/
-void clang_disposeCompilerLibraryResult(CompilerLibraryResult* result);
-```
-
-### Synchronous and Asynchronous Compilation support
-There will be two different versions of the compile api. One will be a simple
-blocking call that will remain blocked until compilation is completed and the
-other will return immediately allowing the caller to monitor it from another
-thread.
-
-#### Synchronous api
-```c++
-/**
-* synchronously compile a file/shader with the given source and arguments.
-* This function blocks until the compilation completes.
-* 
-* A return value of true indicates success, false otherwise.
-* 
-* A CompilerLibraryResult is returned always which may contain additional
-* details about the compilation. 
-* clang_disposeCompilerLibraryResult() must be called to free allocated
-* result buffers.
-*
-* \param instance the compiler instance
-*
-* \param buffer a pointer to a buffer in memory that holds the contents of a
-* source file to compile, or a NULL pointer when the file is specified as a
-* path in the arguments array.
-*
-* \param bufferSize the size of the buffer.
-*
-* \param args an array of arguments to use for compilation
-*
-* \param numArgs the number of arguments in /p args.
-*
-* \param includeHandler a callback function for supplying additional
-* includes on-demand during compilation. This parameter is optional.
-* 
-* \param result additional result information for the compile operation.
-* clang_disposeCompilerLibraryResult must be called to free allocated
-* result memory.
-*/
-
-bool clang_compile(
-    CompilerLibraryInstance instance,
-    const char* buffer,
-    size_t bufferSize,
-    const char** args, size_t numArgs,
-    CompilerIncludeCallback includeHandler /*(optional)*/,
-    CompilerLibraryResult** result);
-```
-
-#### Asynchronous api
-The asynchronous api returns a cookie value. This opaque value will be used to
-monitor progress and retrieve additional result error and status information.
-
-Compilations can also be canceled by calling clang_cancel_compile and passing
-the CompilerLibraryCookie.
-
-If the caller would like to wait for the async compilation to complete matching
-a blocking behavior, they can call clang_WaitForCompilation with their
-cookie with a specified timeout value.
-
-```c++
-/**
-* An opaque type used for tracking compiler library api calls.
-* 
-* This can be used to monitor or cancel outstanding api calls.
-*/
+typedef struct CompilerLibraryInstanceImpl *CompilerLibraryInstance;
+typedef struct CompilerLibraryRequestImpl *CompilerLibraryRequest;
+typedef struct CompilerLibraryJobImpl *CompilerLibraryJob;
 typedef uint64_t CompilerLibraryCookie;
 
-/**
-* Asynchronously compile a file/shader with the given source and arguments
-* and returns a cookie value that can be used to monitor or cancel the
-* operation.
-* 
-* A return value of true indicates that the async compilation has been
-* started/queued. Compile operations may have to wait for available
-* workers to perform the work.
-* 
-* \param instance the compiler instance
-*
-* \param buffer a pointer to a buffer in memory that holds the contents of a
-* source file to compile, or a NULL pointer when the file is specified as a
-* path in the arguments array.
-*
-* \param bufferSize the size of the buffer.
-*
-* \param args an array of arguments to use for compilation
-*
-* \param numArgs the number of arguments in /p args.
-*
-* \param includeHandler a callback function for supplying additional
-* includes ondemand during compilation. This parameter is optional.
-*
-* \param cookie an opaque value returned that can be used to monitor
-* or cancel the operation.  This value is also used to retrieve
-* additional result information after compilation has completed.
-* clang_disposeCompilerLibraryResult must be called to free
-* allocated result memory.
-*/
+typedef enum CompilerLibraryErrorCode {
+  CompilerLibraryError_Success = 0,
+  CompilerLibraryError_Failure = 1,
+  CompilerLibraryError_Busy = 2,
+  CompilerLibraryError_Canceled = 3,
+  CompilerLibraryError_InvalidArguments = 4,
+  CompilerLibraryError_WaitTimeout = 6,
+  CompilerLibraryError_OutOfMemory = 7,
+  CompilerLibraryError_QueueFull = 8,
+  CompilerLibraryError_WorkerCrashed = 9
+} CompilerLibraryErrorCode;
 
-bool clang_compile_async(
-    CompilerLibraryInstance instance,
-    const char* buffer,
-    size_t bufferSize,
-    const char** args, size_t numArgs,
-    CompilerIncludeCallback includeHandler /*(optional)*/,
-    CompilerLibraryCookie* cookie);
+#define CompilerLibraryInfiniteTimeout UINT32_MAX
 
-/**
-* Cancel a compilation operation.
-*
-* If the caller wants to wait for the operation after
-* cancelling it, they can use the cookie value with
-* clang_WaitForCompilation().
-* 
-* An operation may complete before cancelation occurs
-* so the return value from clang_WaitForCompilation may be
-* CompilerLibraryError_Success or CompilerLibraryError_Canceled.
-* 
-* \param instance the compiler instance
-*
-* \param cookie an opaque value returned from clang_compile_async that
-* identifies the operation being canceled.
-* 
-*/
-void clang_cancel_compile(
-    CompilerLibraryInstance instance,
-    CompilerLibraryCookie cookie);
+typedef uint32_t CompilerLibraryOutputKind;
+enum {
+  CompilerLibraryOutput_Object = 1,
+  CompilerLibraryOutput_Diagnostics = 2,
+  CompilerLibraryOutput_Stdout = 3,
+  CompilerLibraryOutput_Stderr = 4,
+  CompilerLibraryOutput_Debug = 5,
+  CompilerLibraryOutput_Reflection = 6,
+  CompilerLibraryOutput_Dependencies = 7,
+  CompilerLibraryOutput_Other = 8
+};
 
-const uint32_t CompilerLibraryInfiniteTimeout = -1;
+typedef struct CompilerLibraryOutput {
+  size_t struct_size;
+  CompilerLibraryOutputKind kind;
+  const char *name;
+  const void *data;
+  size_t size_bytes;
+  const struct CompilerLibraryOutput *next;
+} CompilerLibraryOutput;
 
-/**
-* Wait for a compilation operation to complete.
-*
-* \param instance the compiler instance
-*
-* \param cookie an opaque value returned from clang_compile_async that
-* identifies the operation being canceled.
-* 
-* \param timeout the amount of time in milliseconds to wait for the
-* operation. CompilerLibraryError_WaitTimeout will be returned if the
-* timeout is hit before the operation has completed.
-*/
-CompilerLibraryErrorCode clang_WaitForCompilation(
-    CompilerLibraryInstance instance,
-    CompilerLibraryCookie cookie,
-    uint32_t timeout);
+typedef struct CompilerLibraryResult {
+  size_t struct_size;
+  CompilerLibraryErrorCode error_code;
+  CompilerLibraryCookie operation_cookie;
+  const CompilerLibraryOutput *outputs;
+} CompilerLibraryResult;
 
-/**
-* Callback to retrieve a buffer for the specified include path.
-*
-* This callback is implemented and passed to compile for 
-* functions for supplying custom buffers for the specified
-* include path during compilation.
-*
-* \param path include path
-*
-* \param buffer the buffer with contents for the specified include path. This
-* buffer is owned by the caller.
-*
-* \param bufferSize [out] The size of the buffer in bytes
-*
-* \returns a bool indicating if the contents of the buffer have been filled
-* successfully.
-*/
-typedef bool (*CompilerIncludeCallback) (
-    const wchar_t* path,
-    char** buffer,
-    size_t* bufferSize);
+CompilerLibraryErrorCode clang_createCompilerLibraryJob(
+    CompilerLibraryInstance instance, CompilerLibraryJob *job);
+CompilerLibraryCookie clang_getCompilerLibraryJobCookie(CompilerLibraryJob job);
+CompilerLibraryErrorCode clang_submitCompilerLibraryJob(
+    CompilerLibraryJob job, CompilerLibraryRequest request);
+CompilerLibraryErrorCode clang_waitForCompilerLibraryJob(
+    CompilerLibraryJob job, uint32_t timeout_ms);
+CompilerLibraryErrorCode clang_getCompilerLibraryJobStatus(CompilerLibraryJob job);
+CompilerLibraryErrorCode clang_cancelCompilerLibraryJob(CompilerLibraryJob job);
+CompilerLibraryErrorCode clang_drainCompilerLibraryJob(
+    CompilerLibraryJob job, uint32_t timeout_ms);
+CompilerLibraryErrorCode clang_getCompilerLibraryResult(
+    CompilerLibraryJob job, CompilerLibraryResult **result);
+void clang_retainCompilerLibraryJob(CompilerLibraryJob job);
+void clang_disposeCompilerLibraryJob(CompilerLibraryJob job);
+void clang_disposeCompilerLibraryResult(CompilerLibraryResult *result);
 ```
 
-### Include handlers
-Include handler support works very similar to the DXC compiler library except
-the handler is now a callback function instead of an interface.  The callback
-function is passed in as an optional parameter to the compile entrypoints.
+Public headers require C++ linkage guards and platform export declarations.
+Extensible structures use `struct_size`. Existing field offsets and numeric
+values remain stable within an ABI version. Clients must tolerate unknown output
+kinds and skip unrecognized components. Version negotiation rejects incompatible
+layouts instead of guessing compatibility.
 
-```c++
-/**
-* Callback to retrieve a buffer for the specified include path.
-*
-* This callback is implemented and passed to compile for 
-* functions for supplying custom buffers for the specified
-* include path during compilation.
-*
-* \param path include path
-*
-* \param buffer the buffer with contents for the specified include path. This
-* buffer is owned by the caller.
-*
-* \param bufferSize [out] The size of the buffer in bytes
-*
-* \returns a bool indicating if the contents of the buffer have been filled
-* successfully.
-*/
-typedef bool (*CompilerIncludeCallback) (
-    const wchar_t* path,
-    char** buffer,
-    size_t* bufferSize);
+### Status and result ownership
 
+Submission returns admission status, not compilation status.
+Waiting returns success after any terminal state, including compilation failure.
+A zero timeout polls. A timeout does not cancel the job.
+Job status returns `Busy` before resolution and the final error code afterward.
+API misuse returns `InvalidArguments` without dereferencing null output pointers.
+
+Result acquisition returns `Busy` before resolution. After resolution, acquisition
+returns success and an optional result, independently of the job's final status.
+The function initializes a valid output pointer to null on every call.
+Each nonnull result acquires an independent reference to immutable result storage.
+Repeated acquisition is supported. A null result means no extended feedback is
+available, not that compilation succeeded. The job status remains authoritative.
+
+A result owns its complete linked list, names, and output buffers.
+Multiple components can have the same kind. Names distinguish emitted artifacts.
+An unnamed component has a null name. Counts exclude any optional null terminator.
+Text components use UTF-8, but callers must use byte counts rather than assume
+null termination. Binary artifacts are returned unchanged.
+Clients must not mutate or individually free components.
+Releasing the result releases its reference to all attached data.
+Results remain valid independently of job and instance handles.
+
+Output is returned in memory by default. Host-side helpers can materialize selected
+components to caller-approved paths. Workers never write those paths directly.
+Cancellation cannot undo host writes that already completed.
+
+### Buffer and callback ownership
+
+Retained input buffers use a data pointer, byte count, user data, and release callback:
+
+```c
+typedef void (*CompilerLibraryReleaseBuffer)(
+    void *user_data, const void *data, size_t size_bytes);
+
+typedef struct CompilerLibraryBuffer {
+  size_t struct_size;
+  const void *data;
+  size_t size_bytes;
+  void *user_data;
+  CompilerLibraryReleaseBuffer release;
+} CompilerLibraryBuffer;
 ```
 
-### clang Library Api code snippets
-The following snippet shows how a shader is compiled using the library.
-NOTE: RAII wrappers could be created and used to auto-free returned objects,
-but they are not used here to show raw usage of the api.
+Copy operations do not transfer ownership and do not invoke release callbacks.
+Retain operations explicitly accept ownership of one buffer reference on success.
+On rejection, ownership stays with the caller. A nonnull release callback is
+required for retained buffers, including empty buffers.
+Buffer contents remain immutable until release.
+The release callback runs exactly once after the last library use of that reference.
+This includes submission failure, cancellation, worker failure, and cache eviction.
+A cache retaining a buffer also retains its release obligation.
+IPC transfer does not transfer a caller pointer into the worker process.
 
-#### Synchronous Compilation of a shader
-```c++
-inline std::vector<char> ReadEntireFile(char const* filename)
-{
-  std::ifstream fs(filename, std::ios_base::binary | std::ios_base::in);
-  if (!fs.is_open())
-      throw std::runtime_error("Failed to open file");
+Filesystem providers carry user data and explicit retain/release hooks for provider
+state. The library retains that state before accepting asynchronous work.
+There are no guarantees about callback threads, ordering across jobs, or concurrency.
+Clients must synchronize their callback state. Library locks must not span user
+callback execution. Callbacks cannot block on their own job's completion or drain.
+The scheduling and deadlock rules for submitting dependent jobs need explicit tests.
 
-  fs.seekg(0, std::ios_base::end);
-  auto length = fs.tellg();
-  fs.seekg(0, std::ios_base::beg);
+### Cancellation and shutdown
 
-  std::vector<char> data;
-  data.resize(static_cast<size_t>(length));
+Cancellation stops further application-work callback dispatch for the job and drops
+late worker outputs. Already-dispatched callbacks can finish.
+Release callbacks are mandatory cleanup and are never suppressed.
+Cancellation races with completion. The first terminal transition wins.
+Cancellation of a terminal job does not revoke already-acquired results.
 
-  fs.read(reinterpret_cast<char*>(data.data()), length);
-  return data;
-}
+Cancellation returns without waiting for dispatched callbacks.
+Drain waits for terminal status, completion of dispatched callbacks, and cleanup
+of job-owned provider references. After drain, the job issues no further work callbacks.
+Buffers retained by an independent cache can outlive drain.
+Their release callbacks therefore require buffer-specific state with sufficient lifetime.
 
-int main()
-{
-  CompilerLibraryInstance compiler = clang_createCompilerLibrary();
-  if (compiler)
-  {
-    std::vector<char> source = ReadEntireFile("shader.hlsl");
-    std::vector<const char*> arguments = { "-E", "VSMain", "-T", "vs_6_6" };
+Instance shutdown stops admission, requests cancellation, and drains associated jobs.
+Wait operations must continue to resolve during shutdown.
+Instance configuration selects explicit or last-reference shutdown behavior.
+The implementation must retain internal instance state while jobs still require it.
+Callers must retain handles across concurrent API calls.
+Releasing a handle is not permission to destroy another thread's reference.
+Worker termination strategy and bounded shutdown behavior remain open decisions.
 
-    // Compile (using synchronous api call)
-    CompilerLibraryResult* result = nullptr;
-    if (clang_compile(
-        compiler,
-        source.data(), source.size(),
-        arguments.data(), arguments.size(),
-        nullptr,
-        &result))
-    {
-        std::cout << "Compile succeeded!\n";
+### Filesystem access and include handling
+
+The server uses a VFS and queries the host for compilation filesystem operations.
+Host access supports explicit in-memory mappings, custom filesystem providers,
+and an optional standard disk-backed provider. No disk fallback is implicit.
+Generated sources and disk files can participate in the same virtual namespace.
+Every in-memory source has a virtual filename for diagnostics and relative includes.
+
+The recommended composition is explicit mappings, custom providers, then optional
+host disk access. Final provider ordering remains configurable and requires review.
+Providers distinguish found, not found, denied, and I/O failure.
+Only not found permits fallback to the next provider.
+Metadata, file contents, directory operations, and file identity must agree.
+The implementation uses Clang's existing search rules rather than duplicating them
+in host callbacks.
+
+LLVM VFS receives path operations, not necessarily the spelling from an include
+directive. Paths can be relative or resolved search candidates.
+A provider can map these virtual paths to arbitrary buffers without accessing disk.
+Stable file identity is required for include guards, `#pragma once`, and aliases.
+
+A separate include-spelling adapter remains an option, not the VFS callback contract.
+Such an adapter needs the include name after macro expansion, including-file context,
+quote/angle information, and a resulting virtual file identity.
+Its semantics must cover `__has_include`, nested relative includes, and `#include_next`.
+The existing preprocessor notification callback is not a content-resolution interface.
+
+API filenames use UTF-8. Native filenames without a UTF-8 representation require
+an explicit mapping policy before platform support is declared complete.
+Case sensitivity, separators, aliases, and virtual working directories require a
+defined namespace policy. Process-wide `chdir` is not part of request execution.
+
+### Cache options
+
+Caching is host-managed and independent of direct worker filesystem access.
+The implementation plan separates three cache scopes:
+
+| Cache | Contents | Consistency contract |
+| --- | --- | --- |
+| Per-job lookup cache | Observed metadata, contents, identities, and missing paths | Repeated accesses observe pinned versions within that job. |
+| Shared content cache | Immutable buffers indexed by digest | Path mappings require provider identity and revision information. |
+| Compilation-result cache | Complete result components and dependency observations | Keys include compiler identity, driver mode, arguments, environment, and dependency resolution. |
+
+Per-job pinning does not provide an atomic filesystem snapshot.
+An immutable input manifest is an optional stronger model for reproducible builds.
+Persistent filesystem-backed caches live in the host and use configurable storage
+limits and eviction. Their contents are not automatically trusted as current inputs.
+In-memory overrides take precedence over cached disk mappings.
+Shared caches cannot reuse entries across unrelated provider namespaces.
+Missing-path entries need revision-based invalidation because new files can change
+include search results. Content hashes alone cannot validate a compilation-result cache.
+Persistent and compilation-result caches are follow-up phases, not initial API prerequisites.
+
+### Lifecycle example
+
+The caller supplies an instance and an immutable request built through driver-specific
+APIs. This example handles submission failure and optional feedback without assuming
+a result exists. Artifact consumers receive borrowed data valid until result release.
+
+```c
+CompilerLibraryErrorCode compile_request(
+    CompilerLibraryInstance instance, CompilerLibraryRequest request,
+    void (*consume_output)(const char *name, const void *data, size_t size_bytes)) {
+  CompilerLibraryJob job = NULL;
+  CompilerLibraryResult *result = NULL;
+  CompilerLibraryErrorCode status = clang_createCompilerLibraryJob(instance, &job);
+  if (status != CompilerLibraryError_Success)
+    return status;
+
+  status = clang_submitCompilerLibraryJob(job, request);
+  if (status == CompilerLibraryError_Success)
+    status = clang_waitForCompilerLibraryJob(job, CompilerLibraryInfiniteTimeout);
+
+  if (status == CompilerLibraryError_Success)
+    status = clang_getCompilerLibraryJobStatus(job);
+
+  CompilerLibraryErrorCode result_status = clang_getCompilerLibraryResult(job, &result);
+  if (result_status == CompilerLibraryError_Success && result != NULL) {
+    for (const CompilerLibraryOutput *output = result->outputs;
+         output != NULL; output = output->next) {
+      if (status == CompilerLibraryError_Success &&
+          output->kind == CompilerLibraryOutput_Object && consume_output != NULL)
+        consume_output(output->name, output->data, output->size_bytes);
     }
-    else
-    {
-        std::cout << "Compile failed with error " << result->error_code << "\n";
-    }
-
-    // Look at the results to get more information
-    if (result->stdout_text)
-        std::cout << "Compile Outputs:\n" << result->stdout_text << "\n";
-
-    if (result->stderr_text)
-        std::cout << "Compile Error Outputs:\n" << result->stderr_text << "\n";
-
-    clang_disposeCompilerLibraryResult(result);
-    clang_disposeCompilerLibrary(compiler);
   }
-}
 
-```
-
-#### ASynchronous Compilation of a shader
-```c++
-int main()
-{
-  // Async compilation
-  struct CompileShaderEntry
-  {
-      const char* ShaderFile = nullptr;
-      CompilerLibraryCookie LibraryCookie = 0;
-  };
-
-  CompilerLibraryInstance compiler = clang_createCompilerLibrary();
-  if (compiler)
-  {
-    constexpr size_t numShaders = 3;
-    CompileShaderEntry shaders[numShaders] = { {"shader1.hlsl"},{"shader2.hlsl"},{"shader3.hlsl"} };
-
-    // Kick off a collection of shaders for compilation asynchronously
-    for (auto& shader : shaders)
-    {
-      std::vector<char> source = ReadEntireFile(shader.ShaderFile);
-      std::vector<const char*> arguments = { "-E", "VSMain", "-T", "vs_6_6", "-WX", "-Zi" };
-
-      // Compile (using asynchronous api call)
-      if (clang_compile_async(
-          compiler,
-          source.data(), source.size(),
-          arguments.data(), arguments.size(),
-          nullptr,
-          &shader.LibraryCookie))
-      {
-          std::cout << "Compile started! cookie = " << shader.LibraryCookie << " returned for tracking..\n";
-      }
-      else
-      {
-          // Async compilation could not be started for some reason.
-          CompilerLibraryResult* asyncFailresult = nullptr;
-          clang_getCompilerLibraryResult(
-            compiler, shader.LibraryCookie, &asyncFailresult);
-          std::cout << "Compile failed to start!, Error = " << asyncFailresult->error_code << "\n";
-          clang_disposeCompilerLibraryResult(asyncFailresult);
-      }
-    }
-
-    // This example loops all compilations in flight and waits for each to
-    // complete.
-    // Any timeout failures detected will result in cancelation of the
-    // compilation.
-    // This is for demonstration of the clang_cancel_compile function purposes
-    // only.
-    constexpr uint32_t WaitTimeOut = 6000; // arbitrary wait time here..(could be infinite)
-    for (auto& shader : shaders)
-    {
-      CompilerLibraryErrorCode waitResult;
-
-      // Wait for each compilation to complete.
-      waitResult = clang_WaitForCompilation(compiler, shader.LibraryCookie, WaitTimeOut);
-      if (waitResult == CompilerLibraryError_WaitTimeout)
-      {
-          std::cout << "Compilation is taking longer than " << WaitTimeOut << " milliseconds!\n";
-
-          // Let's not wait anymore and just cancel the compilation to
-          // demonstrate how that works.
-          std::cout << "Canceling compilation for " << shader.ShaderFile << "\n";
-          clang_cancel_compile(compiler, shader.LibraryCookie);
-      }
-      else
-      {
-          // Shader compilation has completed, look at the error code and any
-          // results to get more information about the compilation.
-          CompilerLibraryResult* result = nullptr;
-          clang_getCompilerLibraryResult(compiler, shader.LibraryCookie, &result);
-          if (result->error_code != CompilerLibraryError_Success)
-              std::cout << "Compile failed!, Error = " << result->error_code << "\n";
-
-          if (result->stdout_text)
-              std::cout << "Compile Outputs:\n" << result->stdout_text << "\n";
-
-          if (result->stderr_text)
-              std::cout << "Compile Error Outputs:\n" << result->stderr_text << "\n";
-
-          clang_disposeCompilerLibraryResult(result);
-      }
-    }
-    clang_disposeCompilerLibrary(compiler);
-  }
+  clang_disposeCompilerLibraryResult(result);
+  clang_disposeCompilerLibraryJob(job);
+  return status;
 }
 ```
+
+Disposal accepts null handles. This example consumes successful object outputs only.
+Clients can also inspect diagnostic components after submission or compilation failure.
+Request construction examples must be added after builder and provider declarations
+are specified. The historical DXC examples above are not tests of this API.
+
+### Open decisions
+
+The implementation plan must assign owners and acceptance criteria for these choices:
+
+* LLVM library target, public header location, export naming, and installation layout.
+* ABI negotiation, minimum C version, and complete configuration and builder declarations.
+* Driver mode identifiers, supported initial modes, and environment allowlists.
+* Provider ordering, namespace rules, revision tokens, and include-spelling adapter scope.
+* Pool sharing, default worker and queue limits, and configurable instance shutdown policies.
+* Cancellation dispatch synchronization, worker termination, and drain timeout behavior.
+* Persistent cache durability, invalidation, and cross-process coordination.
+
+### Implementation sequence and acceptance criteria
+
+1. Define the C header and driver request builders. Compile header and lifecycle examples as C and C++ on supported platforms.
+2. Implement jobs, cookies, status, and result ownership without workers. Test admission failure, null feedback, repeated acquisition, and concurrent waiters.
+3. Implement a compatible server handshake and bounded worker pool. Test launch failure, queue saturation, worker crashes, and replacement.
+4. Implement host VFS providers and retained buffers. Test generated sources, disk access, denied fallback, nested includes, and exactly-once release.
+5. Implement output capture, cancellation, drain, and shutdown. Test callback races, late-output rejection, independent result lifetimes, and leak-free cleanup.
+6. Add per-job caching and instrument filesystem access. Test version pinning, missing paths, provider isolation, and absence of direct worker compilation I/O.
+7. Evaluate shared and persistent caches using measured IPC costs. Specify invalidation before enabling cross-job reuse.
 
 ## Resources
 
